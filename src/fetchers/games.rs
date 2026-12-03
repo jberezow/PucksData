@@ -19,7 +19,7 @@ pub struct StatsApiResponse<T> {
 ///
 /// The stats API names the visitor fields `visitingTeamId` and
 /// `visitingScore`, unlike the boxscore API's nested `awayTeam` object.
-#[derive(Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct StatsGameRecord {
     pub id: i64,
     pub season: i32,
@@ -102,8 +102,7 @@ pub async fn fetch_team_id_to_franchise_id_map() -> Result<HashMap<i64, i64>, An
 
 /// Fetch all games for a season from the stats endpoint (paginates at limit=500).
 ///
-/// Query field names are `season` and `id`; the otherwise common
-/// `seasonId` and `gameId` forms return HTTP 400 here.
+/// If the upstream rejects its season filter, reconcile the official club schedules.
 pub async fn fetch_games_for_season(season_year: i32) -> Result<Vec<StatsGameRecord>, AnyError> {
     let mut all_games: Vec<StatsGameRecord> = Vec::new();
     let mut start: usize = 0;
@@ -113,7 +112,17 @@ pub async fn fetch_games_for_season(season_year: i32) -> Result<Vec<StatsGameRec
         let url = format!(
             "https://api.nhle.com/stats/rest/en/game?limit={limit}&start={start}&sort=id&dir=asc&cayenneExp=season%3D{season_year}"
         );
-        let json = fetch_api_text(&url).await?;
+        let json = match fetch_api_text(&url).await {
+            Ok(json) => json,
+            Err(ApiError::Other(400)) => {
+                tracing::warn!(
+                    season = season_year,
+                    "season catalog filter rejected; reconciling club schedules"
+                );
+                return fetch_club_catalog(season_year).await;
+            }
+            Err(error) => return Err(error.into()),
+        };
         let resp: StatsApiResponse<StatsGameRecord> = serde_json::from_str(&json)?;
         if resp.total < 0 || expected_total.is_some_and(|total| total != resp.total) {
             return Err("game catalog changed during pagination; retry required".into());
@@ -137,6 +146,116 @@ pub async fn fetch_games_for_season(season_year: i32) -> Result<Vec<StatsGameRec
         return Err("inconsistent game catalog identity/count".into());
     }
     Ok(all_games)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CalendarTeam {
+    id: i64,
+    season_id: i32,
+    abbrev: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ClubGame {
+    id: i64,
+    season: i32,
+    game_date: String,
+    game_type: i16,
+    home_team: BoxscoreTeam,
+    away_team: BoxscoreTeam,
+}
+
+#[derive(Deserialize)]
+struct ClubSchedule {
+    games: Vec<ClubGame>,
+}
+
+async fn fetch_club_catalog(season: i32) -> Result<Vec<StatsGameRecord>, AnyError> {
+    #[derive(Deserialize)]
+    struct Calendar {
+        teams: Vec<CalendarTeam>,
+    }
+    let url = format!(
+        "https://api-web.nhle.com/v1/schedule-calendar/{}-12-01",
+        season / 10000
+    );
+    let calendar: Calendar = serde_json::from_str(&fetch_api_text(&url).await?)?;
+    let mut teams = std::collections::HashSet::new();
+    if calendar.teams.is_empty()
+        || calendar.teams.iter().any(|t| {
+            t.season_id != season
+                || t.id <= 0
+                || !teams.insert(t.id)
+                || t.abbrev.len() != 3
+                || !t.abbrev.bytes().all(|b| b.is_ascii_uppercase())
+        })
+    {
+        return Err("club calendar has missing, duplicate or wrong-season teams".into());
+    }
+    let mut schedules = Vec::new();
+    for team in calendar.teams {
+        let url = format!(
+            "https://api-web.nhle.com/v1/club-schedule-season/{}/{season}",
+            team.abbrev
+        );
+        let schedule: ClubSchedule = serde_json::from_str(&fetch_api_text(&url).await?)?;
+        schedules.push((team.id, schedule));
+    }
+    reconcile_club_catalog(season, schedules)
+}
+
+fn reconcile_club_catalog(
+    season: i32,
+    schedules: Vec<(i64, ClubSchedule)>,
+) -> Result<Vec<StatsGameRecord>, AnyError> {
+    let mut games = HashMap::<i64, (StatsGameRecord, std::collections::HashSet<i64>)>::new();
+    if schedules.is_empty() {
+        return Err("empty club catalog".into());
+    }
+    for (team, schedule) in schedules {
+        if schedule.games.is_empty() {
+            return Err("empty club schedule".into());
+        }
+        for game in schedule.games {
+            if game.season != season
+                || game.id / 1_000_000 != i64::from(season / 10000)
+                || game.home_team.id == game.away_team.id
+                || (team != game.home_team.id && team != game.away_team.id)
+            {
+                return Err("club schedule returned an inconsistent game identity".into());
+            }
+            let record = StatsGameRecord {
+                id: game.id,
+                season: game.season,
+                game_date: game.game_date,
+                game_type: game.game_type,
+                home_team_id: game.home_team.id,
+                away_team_id: game.away_team.id,
+                home_score: game.home_team.score,
+                away_score: game.away_team.score,
+            };
+            match games.entry(record.id) {
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert((record, std::collections::HashSet::from([team])));
+                }
+                std::collections::hash_map::Entry::Occupied(mut entry) => {
+                    let (previous, seen) = entry.get_mut();
+                    if previous != &record || !seen.insert(team) {
+                        return Err("club schedules conflict or repeat a game".into());
+                    }
+                }
+            }
+        }
+    }
+    // A partial feed must not silently become an accepted season catalog.
+    if games.values().any(|(_, teams)| teams.len() != 2) {
+        return Err("club catalog is missing an opponent's game confirmation".into());
+    }
+    let mut games: Vec<_> = games.into_values().map(|(game, _)| game).collect();
+    games.sort_unstable_by_key(|g| g.id);
+    Ok(games)
 }
 
 /// Fetch the boxscore for a single game. On serde parse failure returns ApiError::Other(0).
@@ -338,8 +457,9 @@ fn needs_enrichment(
         fresh.home_team_id,
         fresh.away_team_id,
         fresh.game_type,
-        fresh.home_score,
-        fresh.away_score,
+        // Missing source scores preserve stored values, just like the loader's COALESCE.
+        fresh.home_score.or(old.home_score),
+        fresh.away_score.or(old.away_score),
     ) != (
         old.season,
         old.game_date,
@@ -464,6 +584,73 @@ mod tests {
     use super::*;
     use time::macros::{date, datetime};
 
+    fn club_schedule() -> ClubSchedule {
+        serde_json::from_value(serde_json::json!({"games": [{
+            "id": 2026020001, "season": 20262027, "gameDate": "2026-09-29",
+            "gameType": 2, "homeTeam": {"id": 12, "score": 0},
+            "awayTeam": {"id": 13, "score": 1}
+        }]}))
+        .unwrap()
+    }
+
+    #[test]
+    fn club_catalog_requires_agreement_from_both_participants() {
+        let games =
+            reconcile_club_catalog(20262027, vec![(12, club_schedule()), (13, club_schedule())])
+                .unwrap();
+        assert_eq!(games.len(), 1);
+        assert_eq!(games[0].id, 2026020001);
+        assert_eq!(
+            (games[0].home_score, games[0].away_score),
+            (Some(0), Some(1))
+        );
+        assert!(reconcile_club_catalog(20262027, vec![(12, club_schedule())]).is_err());
+        assert!(reconcile_club_catalog(20262027, vec![]).is_err());
+        assert!(reconcile_club_catalog(
+            20262027,
+            vec![(12, club_schedule()), (13, ClubSchedule { games: vec![] })]
+        )
+        .is_err());
+        for change in ["score", "date", "season", "id", "opponent", "duplicate"] {
+            let mut other = club_schedule();
+            match change {
+                "score" => other.games[0].away_team.score = Some(2),
+                "date" => other.games[0].game_date = "2026-09-30".into(),
+                "season" => other.games[0].season = 20252026,
+                "id" => other.games[0].id = 2025020001,
+                "opponent" => other.games[0].away_team.id = 14,
+                "duplicate" => other.games.extend(club_schedule().games),
+                _ => unreachable!(),
+            }
+            assert!(
+                reconcile_club_catalog(20262027, vec![(12, club_schedule()), (13, other)]).is_err(),
+                "accepted invalid club feed: {change}"
+            );
+        }
+    }
+
+    #[test]
+    fn club_catalog_preserves_unplayed_games_without_inventing_scores() {
+        let mut home = club_schedule();
+        let mut away = club_schedule();
+        for schedule in [&mut home, &mut away] {
+            schedule.games[0].home_team.score = None;
+            schedule.games[0].away_team.score = None;
+        }
+        let games = reconcile_club_catalog(20262027, vec![(12, home), (13, away)]).unwrap();
+        assert_eq!((games[0].home_score, games[0].away_score), (None, None));
+    }
+
+    #[tokio::test]
+    #[ignore = "calls live NHL catalog and club schedule endpoints; no database writes"]
+    async fn live_club_catalog_matches_season_contract() {
+        let season = crate::process::sync::current_season();
+        let games = fetch_games_for_season(season).await.unwrap();
+        assert!(games.len() > 1000);
+        assert!(games.iter().all(|g| g.season == season));
+        assert!(games.windows(2).all(|pair| pair[0].id < pair[1].id));
+    }
+
     fn catalog(id: i64, day: &str) -> StatsGameRecord {
         StatsGameRecord {
             id,
@@ -518,6 +705,30 @@ mod tests {
             let fresh = transform_game(&stats, None, &map).unwrap();
             assert!(needs_enrichment(&fresh, Some(&stored(&stats)), from, today));
         }
+    }
+
+    #[test]
+    fn omitted_club_scores_do_not_reenrich_unchanged_distant_games() {
+        let map = HashMap::from([(1, 11), (2, 22)]);
+        let mut stats = catalog(1, "2026-12-01");
+        let old = stored(&stats);
+        stats.home_score = None;
+        stats.away_score = None;
+        let fresh = transform_game(&stats, None, &map).unwrap();
+        assert!(!needs_enrichment(
+            &fresh,
+            Some(&old),
+            date!(2026 - 09 - 23),
+            date!(2026 - 09 - 26)
+        ));
+        stats.home_score = Some(0);
+        let changed = transform_game(&stats, None, &map).unwrap();
+        assert!(needs_enrichment(
+            &changed,
+            Some(&old),
+            date!(2026 - 09 - 23),
+            date!(2026 - 09 - 26)
+        ));
     }
 
     #[test]

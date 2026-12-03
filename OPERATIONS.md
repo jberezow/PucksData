@@ -143,6 +143,14 @@ completed-game statistics and corrections. It recovers missing or failed officia
 reports throughout active seasons, including after an outage longer than the
 three-day correction window (fourteen days on Sundays).
 
+If the stats API rejects a season-catalog request with HTTP 400, discovery falls
+back to the official club-season schedules. The requested season's calendar
+provides the club list; every club feed must be nonempty, every game must belong
+to that season and club, and both participating clubs must agree on each game.
+Missing or conflicting feeds fail the refresh without accepting a partial catalog.
+This adds one calendar request and one request per club only on the fallback path;
+boxscore enrichment and source capture still use the existing pipeline.
+
 Frequent `sync-games` and webhook delivery keep consumers current between daily
 runs; see [game update delivery](docs/GAME_WEBHOOKS.md). Full event ingestion,
 historical player audits, archive player repair, derived analytics, and full
