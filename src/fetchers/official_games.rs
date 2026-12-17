@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use serde::Deserialize;
 
 use crate::{
-    api::fetch_api_text,
+    api::{fetch_api_text, ApiError},
     models::{DbOfficialGoalieGame, DbOfficialSkaterGame},
     AnyError,
 };
@@ -403,6 +403,20 @@ fn parse_game_stats(
     })
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("NHL {report} request failed: {source}")]
+struct OfficialReportFetchError {
+    report: &'static str,
+    #[source]
+    source: ApiError,
+}
+
+async fn fetch_report(report: &'static str, url: &str) -> Result<String, OfficialReportFetchError> {
+    fetch_api_text(url)
+        .await
+        .map_err(|source| OfficialReportFetchError { report, source })
+}
+
 /// Fetch all official player statistics for one completed NHL game.
 pub async fn fetch_official_game_stats(
     game_id: i64,
@@ -412,9 +426,9 @@ pub async fn fetch_official_game_stats(
     let skater_realtime_url = report_url("skater", "realtime", game_id);
     let goalie_summary_url = report_url("goalie", "summary", game_id);
     let (skater_summary, skater_realtime, goalie_summary) = tokio::try_join!(
-        fetch_api_text(&skater_summary_url),
-        fetch_api_text(&skater_realtime_url),
-        fetch_api_text(&goalie_summary_url),
+        fetch_report("skater/summary", &skater_summary_url),
+        fetch_report("skater/realtime", &skater_realtime_url),
+        fetch_report("goalie/summary", &goalie_summary_url),
     )?;
     let mut stats = parse_game_stats(
         game_id,
@@ -423,10 +437,8 @@ pub async fn fetch_official_game_stats(
         &skater_realtime,
         &goalie_summary,
     )?;
-    let boxscore = fetch_api_text(&format!(
-        "https://api-web.nhle.com/v1/gamecenter/{game_id}/boxscore"
-    ))
-    .await?;
+    let boxscore_url = format!("https://api-web.nhle.com/v1/gamecenter/{game_id}/boxscore");
+    let boxscore = fetch_report("gamecenter/boxscore", &boxscore_url).await?;
     validate_boxscore(&mut stats, &boxscore)?;
     Ok(stats)
 }
@@ -434,6 +446,22 @@ pub async fn fetch_official_game_stats(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn identifies_rejected_report_without_losing_http_status() {
+        let error = OfficialReportFetchError {
+            report: "skater/realtime",
+            source: ApiError::Other(400),
+        };
+        assert_eq!(
+            error.to_string(),
+            "NHL skater/realtime request failed: HTTP error: 400"
+        );
+        assert!(matches!(
+            std::error::Error::source(&error).and_then(|source| source.downcast_ref::<ApiError>()),
+            Some(ApiError::Other(400))
+        ));
+    }
 
     #[test]
     fn builds_game_filtered_report_url() {
