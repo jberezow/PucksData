@@ -77,7 +77,7 @@ async fn daily_recovers_old_missing_reports_only_in_active_seasons() {
     .unwrap();
     let selected: Vec<_> = selected
         .into_iter()
-        .map(|(id, _)| id)
+        .map(|(id, _, _)| id)
         .filter(|id| ids.contains(id))
         .collect();
     assert_eq!(selected, vec![ids[0], ids[1]]);

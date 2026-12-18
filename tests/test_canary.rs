@@ -11,6 +11,7 @@ async fn live_api_to_postgres_canary() {
     // The shared HTTP client's connection tasks must outlive every check.
     live_seasons_load_into_postgres().await;
     live_completed_game_captures_sources_and_normalized_snapshots().await;
+    live_paginated_reports_are_shared_across_games().await;
     incremental_schedule_skips_cached_games_and_enriches_a_catalog_change().await;
 }
 
@@ -77,6 +78,48 @@ async fn live_completed_game_captures_sources_and_normalized_snapshots() {
     let observations: i64 = sqlx::query_scalar("SELECT count(*) FROM ingestion.source_observations o JOIN ingestion.attempts a USING(attempt_id) WHERE (a.dataset IN ('events','official_games') AND a.entity_key=$1) OR (a.dataset='canary' AND a.entity_key='completed-game')")
         .bind(game_id.to_string()).fetch_one(pool).await.unwrap();
     assert!(observations >= 6);
+}
+
+/// This date spans multiple pages. Each game must retain its own validated
+/// inventory and reference the same captured report pages, even on a retry.
+async fn live_paginated_reports_are_shared_across_games() {
+    let pool = common::test_pool().await;
+    let date = time::macros::date!(2026 - 12 - 17);
+    let mut games = Vec::new();
+    for id in [2026020551, 2026020558] {
+        games.push(
+            pucksdata::fetchers::games::fetch_single_game(id)
+                .await
+                .unwrap(),
+        );
+    }
+    pucksdata::loaders::games::upsert_games(pool, &games, &indicatif::ProgressBar::hidden())
+        .await
+        .unwrap();
+    let summary =
+        pucksdata::process::official_games::run_official_games(pool, None, Some(date), Some(date))
+            .await
+            .unwrap();
+    assert!(summary.games >= 2);
+    assert!(summary.skaters >= 72 && summary.goalies >= 5);
+    let (pages, shared): (i64, i64) = sqlx::query_as(
+        "WITH latest AS (
+             SELECT max(attempt_id) AS attempt_id FROM ingestion.attempts
+             WHERE dataset='official_games' AND entity_key IN ('2026020551','2026020558')
+             GROUP BY entity_key
+         ), receipts AS (
+             SELECT url, content_sha256, observed_at, count(DISTINCT attempt_id) AS games
+             FROM ingestion.source_observations JOIN latest USING(attempt_id)
+             WHERE url LIKE 'https://api.nhle.com/stats/rest/en/%'
+             GROUP BY url,content_sha256,observed_at
+         )
+         SELECT count(*), count(*) FILTER (WHERE games=2) FROM receipts",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert!(pages > 3, "expected paginated reports");
+    assert_eq!(shared, pages);
 }
 
 /// Seed a synthetic previously-enriched cache from the live catalog, then verify
