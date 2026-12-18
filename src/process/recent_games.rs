@@ -94,7 +94,7 @@ pub async fn daily(pool: &sqlx::PgPool) -> Result<(), crate::AnyError> {
     let from = today - time::Duration::days(super::sync::correction_days()? as i64);
     let teams = fetchers::teams::fetch_teams().await?;
     loaders::teams::upsert_teams(pool, &teams, &indicatif::ProgressBar::hidden()).await?;
-    super::attempts::track(
+    let scheduled = super::attempts::track(
         pool,
         "schedule",
         "current",
@@ -126,9 +126,49 @@ pub async fn daily(pool: &sqlx::PgPool) -> Result<(), crate::AnyError> {
         ),
     )
     .await;
+    // Publish the completed datasets even on a partial pass. The schedule
+    // above must have succeeded before an official audit can be advertised.
+    record_daily_progress(
+        pool,
+        scheduled,
+        players.is_ok(),
+        official.as_ref().ok().map(|summary| summary.games),
+    )
+    .await?;
     players?;
     let summary = official?;
     record_daily_success(pool, summary.games).await?;
+    Ok(())
+}
+
+/// Record the stages of a daily pass that refreshed the schedule. Only
+/// successful stages advance. A successful empty audit is distinct from
+/// one with incomplete reports. The overall marker still requires all stages.
+pub async fn record_daily_progress(
+    pool: &sqlx::PgPool,
+    scheduled: usize,
+    rosters_complete: bool,
+    audited: Option<usize>,
+) -> Result<(), sqlx::Error> {
+    let count =
+        |n: usize| i32::try_from(n).map_err(|error| sqlx::Error::Protocol(error.to_string()));
+    sqlx::query(
+        "INSERT INTO ingestion.sync_state(key,last_sync_at,last_sync_games,updated_at)
+         SELECT stage,now(),games,now()
+         FROM (VALUES
+            ('daily_schedule', $1::integer, true),
+            ('daily_rosters', NULL::integer, $2::boolean),
+            ('daily_official_reports', $3::integer, $3 IS NOT NULL)
+         ) AS stages(stage,games,complete)
+         WHERE complete
+         ON CONFLICT(key) DO UPDATE SET last_sync_at=EXCLUDED.last_sync_at,
+             last_sync_games=EXCLUDED.last_sync_games,updated_at=EXCLUDED.updated_at",
+    )
+    .bind(count(scheduled)?)
+    .bind(rosters_complete)
+    .bind(audited.map(count).transpose()?)
+    .execute(pool)
+    .await?;
     Ok(())
 }
 

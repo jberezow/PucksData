@@ -118,6 +118,15 @@ preserves the last accepted snapshot for readers. Inspect the rejected clubs or
 duplicate player ID and retry after the source has settled. The daily official
 game audit can still run while the roster feed is inconsistent.
 
+Daily maintenance publishes separate success times in `public.sync_state`.
+A pass that refreshed the schedule advances `daily_schedule` and records
+`daily_rosters` and `daily_official_reports` only for stages that succeeded.
+An official audit requires the refreshed schedule and all selected reports.
+An empty successful audit records zero games. A missing report preserves the
+previous report timestamp. Readers that require every stage should keep
+using `official_games` for the complete daily pass. Frequent game polling
+does not advance any of these markers.
+
 The default sync correction window is three days, widened to fourteen on
 Sundays (UTC). Failed or partial syncs return an error and preserve the previous
 success watermark. Shift ingestion runs separately from sync.
