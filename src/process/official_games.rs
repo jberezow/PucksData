@@ -1,5 +1,6 @@
 //! Orchestration for loading and auditing official player/game statistics.
 
+use crate::fetchers::official_games::ReportBatch;
 use std::sync::Arc;
 
 use tokio::{sync::Semaphore, task::JoinSet};
@@ -13,10 +14,9 @@ pub struct OfficialGamesSummary {
 async fn load_one_inner(
     pool: &sqlx::PgPool,
     game_id: i64,
-    game_type: i16,
+    reports: &ReportBatch,
 ) -> Result<(usize, usize), crate::AnyError> {
-    let stats =
-        crate::fetchers::official_games::fetch_official_game_stats(game_id, game_type).await?;
+    let stats = reports.fetch(game_id).await?;
     if stats.skaters.is_empty() && stats.goalies.is_empty() {
         return Err(format!("official reports returned no players for game {game_id}").into());
     }
@@ -26,13 +26,13 @@ async fn load_one_inner(
 async fn load_one(
     pool: &sqlx::PgPool,
     game_id: i64,
-    game_type: i16,
+    reports: &ReportBatch,
 ) -> Result<(usize, usize), crate::AnyError> {
     super::attempts::track(
         pool,
         "official_games",
         &game_id.to_string(),
-        load_one_inner(pool, game_id, game_type),
+        load_one_inner(pool, game_id, reports),
     )
     .await
 }
@@ -47,16 +47,16 @@ pub async fn run_official_games(
     if from.zip(to).is_some_and(|(start, end)| start > end) {
         return Err("official audit start date must not follow end date".into());
     }
-    let candidates: Vec<(i64, i16)> = if let Some(game_id) = game_id {
-        sqlx::query_as::<_, (i64, i16)>(
-            "SELECT game_id, game_type FROM games WHERE game_id = $1 AND game_state IN ('OFF','OVER','FINAL') AND game_type IN (2,3)",
+    let candidates: Vec<(i64, i16, time::Date)> = if let Some(game_id) = game_id {
+        sqlx::query_as::<_, (i64, i16, time::Date)>(
+            "SELECT game_id, game_type, game_date FROM games WHERE game_id = $1 AND game_state IN ('OFF','OVER','FINAL') AND game_type IN (2,3)",
         )
         .bind(game_id)
         .fetch_all(pool)
         .await?
     } else {
-        sqlx::query_as::<_, (i64, i16)>(
-            r#"SELECT game_id, game_type
+        sqlx::query_as::<_, (i64, i16, time::Date)>(
+            r#"SELECT game_id, game_type, game_date
                FROM games
                WHERE game_state IN ('OFF','OVER','FINAL')
                  AND game_type IN (2, 3)
@@ -80,7 +80,7 @@ pub async fn run_official_games(
 pub async fn query_sync_candidates(
     pool: &sqlx::PgPool,
     from: time::Date,
-) -> Result<Vec<(i64, i16)>, sqlx::Error> {
+) -> Result<Vec<(i64, i16, time::Date)>, sqlx::Error> {
     sqlx::query_as(
         r#"WITH latest AS MATERIALIZED (
             SELECT DISTINCT ON(entity_key) entity_key, outcome
@@ -92,7 +92,7 @@ pub async fn query_sync_candidates(
             SELECT g.game_id FROM games g JOIN latest a ON a.entity_key=g.game_id::text
             WHERE a.outcome IN ('failed','running','unavailable')
         )
-        SELECT g.game_id, g.game_type FROM games g JOIN candidates c USING(game_id)
+        SELECT g.game_id, g.game_type, g.game_date FROM games g JOIN candidates c USING(game_id)
         WHERE g.game_state IN ('OFF','OVER','FINAL') AND g.game_type IN (2,3)
         ORDER BY g.game_date, g.game_id"#,
     )
@@ -114,9 +114,9 @@ pub async fn query_current_candidates(
     pool: &sqlx::PgPool,
     from: time::Date,
     seasons: &[i32],
-) -> Result<Vec<(i64, i16)>, sqlx::Error> {
+) -> Result<Vec<(i64, i16, time::Date)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT g.game_id, g.game_type FROM games g
+        "SELECT g.game_id, g.game_type, g.game_date FROM games g
          LEFT JOIN LATERAL (
              SELECT outcome FROM ingestion.attempts
              WHERE dataset='official_games' AND entity_key=g.game_id::text
@@ -141,19 +141,25 @@ pub async fn sync_current_official_games(
     load_candidates(pool, query_current_candidates(pool, from, seasons).await?).await
 }
 
-async fn load_candidates(
+pub(super) async fn load_candidates(
     pool: &sqlx::PgPool,
-    candidates: Vec<(i64, i16)>,
+    mut candidates: Vec<(i64, i16, time::Date)>,
 ) -> Result<OfficialGamesSummary, crate::AnyError> {
     let semaphore = Arc::new(Semaphore::new(5));
     let mut tasks = JoinSet::new();
-    for (game_id, game_type) in candidates.iter().copied() {
-        let permit = semaphore.clone().acquire_owned().await?;
-        let pool = pool.clone();
-        tasks.spawn(async move {
-            let _permit = permit;
-            (game_id, load_one(&pool, game_id, game_type).await)
-        });
+    // Drop each batch as soon as its last game finishes, including on archive replays.
+    candidates.sort_unstable_by_key(|&(id, kind, date)| (date, kind, id));
+    for group in candidates.chunk_by(|a, b| a.2 == b.2 && a.1 == b.1) {
+        let batch = Arc::new(ReportBatch::new(group[0].2, group[0].1));
+        for &(game_id, _, _) in group {
+            let reports = batch.clone();
+            let permit = semaphore.clone().acquire_owned().await?;
+            let pool = pool.clone();
+            tasks.spawn(async move {
+                let _permit = permit;
+                (game_id, load_one(&pool, game_id, &reports).await)
+            });
+        }
     }
 
     let mut skaters = 0;

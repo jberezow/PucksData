@@ -287,8 +287,17 @@ PucksData does not need to run continuously during the offseason.
 ## Scheduled workflows
 
 The daily `NHL API and ingestion canary` exercises live NHL season endpoints,
-validates response shapes and writes to disposable PostgreSQL. It can also be
-started from the Actions tab and never connects to production.
+checks paginated official player reports against completed boxscores, and writes
+to disposable PostgreSQL. It verifies that two games on a busy date share the
+same captured pages. It can also be started from the Actions tab and never
+connects to production.
+
+Official reports use the NHL game date and game type. An HTTP failure includes
+the report, date, game type and page offset. After a source outage, run
+`pucksdata sync-games --daily` with `PUCKSDATA_CORRECTION_DAYS` covering the
+affected dates and verify the `official_games` watermark advances. Compare
+completed games with `analytics.official_game_revisions` and check webhook
+delivery before asking consumers to reconcile the same range.
 
 `Manual database maintenance` has no cron schedule: the production ingestion
 service already performs morning and noon game maintenance. Manual dispatch

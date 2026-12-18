@@ -32,6 +32,7 @@ pub async fn run(pool: &sqlx::PgPool) -> Result<(), crate::AnyError> {
     let mapping = fetchers::games::fetch_team_id_to_franchise_id_map().await?;
     let games = candidates(pool).await?;
     let mut failures = Vec::new();
+    let mut finals = Vec::new();
     for game in games {
         let id: i64 = game.get("game_id");
         let result: Result<(), crate::AnyError> = async {
@@ -59,7 +60,7 @@ pub async fn run(pool: &sqlx::PgPool) -> Result<(), crate::AnyError> {
             loaders::games::upsert_games(pool, &[record], &indicatif::ProgressBar::hidden())
                 .await?;
             if completed {
-                super::official_games::run_official_games(pool, Some(id), None, None).await?;
+                finals.push((id, stats.game_type, game.get("game_date")));
             }
             Ok(())
         }
@@ -72,6 +73,9 @@ pub async fn run(pool: &sqlx::PgPool) -> Result<(), crate::AnyError> {
             }
             failures.push(error);
         }
+    }
+    if let Err(error) = super::official_games::load_candidates(pool, finals).await {
+        failures.push(error);
     }
     if !failures.is_empty() {
         return Err(crate::error::batch_error(

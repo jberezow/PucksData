@@ -1,31 +1,79 @@
 //! Fetches league-published player statistics at one-game grain.
 //!
-//! The stats API can filter its standard reports by `gameId`. Combining the
-//! skater summary and realtime reports supplies the final-boxscore categories
-//! downstream consumers need without weakening the event-first schema.
+//! The stats API exposes game-level rows by date. Share pages within a
+//! refresh, then isolate one game before joining or validating any players.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde::Deserialize;
+use serde_json::Value;
+use time::Date;
+use tokio::sync::OnceCell;
 
 use crate::{
-    api::fetch_api_text,
+    api::{fetch_api_text, ApiError},
     models::{DbOfficialGoalieGame, DbOfficialSkaterGame},
     AnyError,
 };
 
+const PAGE_SIZE: usize = 100;
+
 #[derive(Deserialize)]
-struct ReportResponse<T> {
-    data: Vec<T>,
+struct Page {
+    data: Vec<Value>,
+    total: usize,
+}
+
+#[derive(Default)]
+struct Report {
+    by_game: HashMap<i64, Vec<Value>>,
+    seen: HashSet<(i64, i64)>,
     total: Option<usize>,
 }
 
-impl<T> ReportResponse<T> {
-    fn validate_count(&self) -> Result<(), crate::AnyError> {
-        if self.total.is_some_and(|total| total != self.data.len()) {
-            return Err("official report count disagrees with returned rows".into());
+impl Report {
+    /// Reject incomplete or shifting pagination before accepting any games.
+    fn append(&mut self, date: Date, page: Page) -> Result<bool, AnyError> {
+        let count = self.seen.len() + page.data.len();
+        if *self.total.get_or_insert(page.total) != page.total
+            || count > page.total
+            || page.data.len() > PAGE_SIZE
+            || (page.data.is_empty() && count < page.total)
+        {
+            return Err("inconsistent official report pagination".into());
         }
-        Ok(())
+        let expected_date = date.to_string();
+        for row in page.data {
+            let game = row["gameId"].as_i64().ok_or("missing gameId")?;
+            let player = row["playerId"].as_i64().ok_or("missing playerId")?;
+            if game <= 0
+                || player <= 0
+                || row["gameDate"] != expected_date
+                || !self.seen.insert((game, player))
+            {
+                return Err("duplicate or out-of-scope official report row".into());
+            }
+            self.by_game.entry(game).or_default().push(row);
+        }
+        Ok(count == page.total)
+    }
+
+    fn rows<T: serde::de::DeserializeOwned>(
+        &self,
+        game: i64,
+        season: i32,
+    ) -> Result<Vec<T>, AnyError> {
+        self.by_game
+            .get(&game)
+            .into_iter()
+            .flatten()
+            .map(|row| {
+                if row.get("seasonId").is_some_and(|id| id != season) {
+                    return Err("official report season disagrees with boxscore".into());
+                }
+                Ok(T::deserialize(row)?)
+            })
+            .collect()
     }
 }
 
@@ -33,12 +81,11 @@ impl<T> ReportResponse<T> {
 #[serde(rename_all = "camelCase")]
 struct SkaterSummaryRow {
     player_id: i64,
-    season_id: i32,
     skater_full_name: String,
     #[serde(default)]
     position_code: Option<String>,
-    #[serde(default)]
-    team_abbrevs: Option<String>,
+    #[serde(default, alias = "teamAbbrevs")]
+    team_abbrev: Option<String>,
     #[serde(default)]
     goals: Option<i32>,
     #[serde(default)]
@@ -89,10 +136,9 @@ struct SkaterRealtimeRow {
 #[serde(rename_all = "camelCase")]
 struct GoalieSummaryRow {
     player_id: i64,
-    season_id: i32,
     goalie_full_name: String,
-    #[serde(default)]
-    team_abbrevs: Option<String>,
+    #[serde(default, alias = "teamAbbrevs")]
+    team_abbrev: Option<String>,
     #[serde(default)]
     goals: Option<i32>,
     #[serde(default)]
@@ -203,9 +249,8 @@ impl OfficialGameStats {
 
 /// A second NHL presentation establishes player inventory before replacement.
 /// It is a completeness guard, not an independent statistical accuracy oracle.
-fn validate_boxscore(stats: &mut OfficialGameStats, body: &str) -> Result<(), crate::AnyError> {
+fn validate_boxscore(stats: &mut OfficialGameStats, value: &Value) -> Result<(), crate::AnyError> {
     stats.validate()?;
-    let value: serde_json::Value = serde_json::from_str(body)?;
     if value["id"].as_i64() != Some(stats.game_id)
         || !value["gameState"]
             .as_str()
@@ -291,48 +336,50 @@ fn validate_boxscore(stats: &mut OfficialGameStats, body: &str) -> Result<(), cr
     Ok(())
 }
 
-pub fn report_url(entity: &str, report: &str, game_id: i64) -> String {
+fn report_url(report: &str, date: Date, game_type: i16, start: usize) -> String {
+    // Keep the NHL web client's canonical filter order and explicit stable sort.
     format!(
-        "https://api.nhle.com/stats/rest/en/{entity}/{report}?limit=-1&cayenneExp=gameId%3D{game_id}"
+        "https://api.nhle.com/stats/rest/en/{report}?isAggregate=false&isGame=true\
+         &sort=%5B%7B%22property%22%3A%22playerId%22%2C%22direction%22%3A%22ASC%22%7D%5D\
+         &start={start}&limit={PAGE_SIZE}&factCayenneExp=gamesPlayed%3E%3D1\
+         &cayenneExp=gameDate%3C%3D%22{date}%2023%3A59%3A59%22\
+         %20and%20gameDate%3E%3D%22{date}%22%20and%20gameTypeId%3D{game_type}"
     )
 }
 
 fn parse_game_stats(
     game_id: i64,
     game_type: i16,
-    skater_summary_json: &str,
-    skater_realtime_json: &str,
-    goalie_summary_json: &str,
-) -> Result<OfficialGameStats, crate::AnyError> {
-    let summaries: ReportResponse<SkaterSummaryRow> = serde_json::from_str(skater_summary_json)?;
-    let realtime: ReportResponse<SkaterRealtimeRow> = serde_json::from_str(skater_realtime_json)?;
-    let goalies: ReportResponse<GoalieSummaryRow> = serde_json::from_str(goalie_summary_json)?;
-    summaries.validate_count()?;
-    realtime.validate_count()?;
-    goalies.validate_count()?;
-    let summary_ids: std::collections::HashSet<_> =
-        summaries.data.iter().map(|r| r.player_id).collect();
-    let realtime_ids: std::collections::HashSet<_> =
-        realtime.data.iter().map(|r| r.player_id).collect();
-    if summary_ids.len() != summaries.data.len()
-        || realtime_ids.len() != realtime.data.len()
-        || (summaries.data.iter().any(|r| r.season_id >= 20092010) && summary_ids != realtime_ids)
-    {
-        return Err("incomplete or duplicate official skater reports".into());
+    season: i32,
+    reports: &DailyReports,
+) -> Result<OfficialGameStats, AnyError> {
+    let summaries = reports
+        .summaries
+        .rows::<SkaterSummaryRow>(game_id, season)?;
+    let realtime = reports
+        .realtime
+        .rows::<SkaterRealtimeRow>(game_id, season)?;
+    let goalies = reports.goalies.rows::<GoalieSummaryRow>(game_id, season)?;
+    if summaries.is_empty() || goalies.is_empty() || (season >= 20092010 && realtime.is_empty()) {
+        return Err(Box::new(crate::error::Deferred(format!(
+            "official reports not yet published for game {game_id}"
+        ))));
     }
-    if summaries.data.is_empty() || goalies.data.is_empty() {
-        return Err(Box::new(crate::error::Deferred(
-            "official snapshot requires both skater and goalie reports".into(),
-        )));
+    if season >= 20092010
+        && summaries
+            .iter()
+            .map(|row| row.player_id)
+            .collect::<HashSet<_>>()
+            != realtime.iter().map(|row| row.player_id).collect()
+    {
+        return Err("incomplete official skater reports".into());
     }
     let mut realtime_by_player: HashMap<i64, SkaterRealtimeRow> = realtime
-        .data
         .into_iter()
         .map(|row| (row.player_id, row))
         .collect();
 
     let skaters = summaries
-        .data
         .into_iter()
         .map(|row| {
             let realtime = realtime_by_player
@@ -341,9 +388,9 @@ fn parse_game_stats(
             DbOfficialSkaterGame {
                 game_id,
                 player_id: row.player_id,
-                season: row.season_id,
+                season,
                 game_type,
-                team_abbrev: row.team_abbrevs,
+                team_abbrev: row.team_abbrev,
                 full_name: row.skater_full_name,
                 position_code: row.position_code,
                 goals: row.goals,
@@ -371,14 +418,13 @@ fn parse_game_stats(
         })
         .collect();
     let goalies = goalies
-        .data
         .into_iter()
         .map(|row| DbOfficialGoalieGame {
             game_id,
             player_id: row.player_id,
-            season: row.season_id,
+            season,
             game_type,
-            team_abbrev: row.team_abbrevs,
+            team_abbrev: row.team_abbrev,
             full_name: row.goalie_full_name,
             goals: row.goals,
             assists: row.assists,
@@ -403,32 +449,140 @@ fn parse_game_stats(
     })
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("NHL {report} request failed: {source}")]
+struct OfficialReportFetchError {
+    report: &'static str,
+    #[source]
+    source: ApiError,
+}
+
+async fn fetch_report(report: &'static str, url: &str) -> Result<String, OfficialReportFetchError> {
+    fetch_api_text(url)
+        .await
+        .map_err(|source| OfficialReportFetchError { report, source })
+}
+
+async fn fetch_pages(report: &'static str, date: Date, game_type: i16) -> Result<Report, AnyError> {
+    let mut rows = Report::default();
+    loop {
+        let start = rows.seen.len();
+        let url = report_url(report, date, game_type, start);
+        let body = fetch_report(report, &url)
+            .await
+            .map_err(|e| format!("{e} (date={date}, type={game_type}, start={start})"))?;
+        let page = serde_json::from_str(&body)
+            .map_err(|e| format!("invalid NHL {report} page for {date} at {start}: {e}"))?;
+        if rows
+            .append(date, page)
+            .map_err(|e| format!("NHL {report} for {date} at {start}: {e}"))?
+        {
+            return Ok(rows);
+        }
+    }
+}
+
+struct DailyReports {
+    summaries: Report,
+    realtime: Report,
+    goalies: Report,
+    source_attempt: Option<i64>,
+}
+
+impl DailyReports {
+    async fn fetch(date: Date, game_type: i16) -> Result<Self, AnyError> {
+        let (summaries, realtime, goalies) = tokio::try_join!(
+            fetch_pages("skater/summary", date, game_type),
+            fetch_pages("skater/realtime", date, game_type),
+            fetch_pages("goalie/summary", date, game_type),
+        )?;
+        Ok(Self {
+            summaries,
+            realtime,
+            goalies,
+            source_attempt: crate::provenance::attempt_id(),
+        })
+    }
+}
+
+/// Share a complete set of pages (or the fetch failure) only within this batch.
+pub(crate) struct ReportBatch {
+    date: Date,
+    game_type: i16,
+    pages: OnceCell<Result<DailyReports, String>>,
+}
+
+impl ReportBatch {
+    pub(crate) fn new(date: Date, game_type: i16) -> Self {
+        Self {
+            date,
+            game_type,
+            pages: OnceCell::new(),
+        }
+    }
+
+    pub(crate) async fn fetch(&self, game_id: i64) -> Result<OfficialGameStats, AnyError> {
+        let (game, body) = fetch_boxscore(game_id).await?;
+        self.for_boxscore(game_id, game, &body).await
+    }
+
+    async fn for_boxscore(
+        &self,
+        game_id: i64,
+        game: BoxscoreScope,
+        body: &Value,
+    ) -> Result<OfficialGameStats, AnyError> {
+        if game.id != game_id
+            || game.game_date != self.date
+            || game.game_type != self.game_type
+            || !crate::process::sync::is_game_completed(&game.game_state)
+        {
+            return Err("boxscore is not the requested completed game, date and type".into());
+        }
+        let reports = self
+            .pages
+            .get_or_init(|| async {
+                DailyReports::fetch(self.date, self.game_type)
+                    .await
+                    .map_err(|e| e.to_string())
+            })
+            .await
+            .as_ref()
+            .map_err(String::as_str)?;
+        if let Some(source) = reports.source_attempt {
+            crate::provenance::link_official_reports(source).await?;
+        }
+        let mut stats = parse_game_stats(game_id, self.game_type, game.season, reports)?;
+        validate_boxscore(&mut stats, body)?;
+        Ok(stats)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BoxscoreScope {
+    id: i64,
+    game_date: Date,
+    game_type: i16,
+    game_state: String,
+    season: i32,
+}
+
+async fn fetch_boxscore(game_id: i64) -> Result<(BoxscoreScope, Value), AnyError> {
+    let url = format!("https://api-web.nhle.com/v1/gamecenter/{game_id}/boxscore");
+    let value: Value = serde_json::from_str(&fetch_report("gamecenter/boxscore", &url).await?)?;
+    Ok((BoxscoreScope::deserialize(&value)?, value))
+}
+
 /// Fetch all official player statistics for one completed NHL game.
 pub async fn fetch_official_game_stats(
     game_id: i64,
     game_type: i16,
 ) -> Result<OfficialGameStats, AnyError> {
-    let skater_summary_url = report_url("skater", "summary", game_id);
-    let skater_realtime_url = report_url("skater", "realtime", game_id);
-    let goalie_summary_url = report_url("goalie", "summary", game_id);
-    let (skater_summary, skater_realtime, goalie_summary) = tokio::try_join!(
-        fetch_api_text(&skater_summary_url),
-        fetch_api_text(&skater_realtime_url),
-        fetch_api_text(&goalie_summary_url),
-    )?;
-    let mut stats = parse_game_stats(
-        game_id,
-        game_type,
-        &skater_summary,
-        &skater_realtime,
-        &goalie_summary,
-    )?;
-    let boxscore = fetch_api_text(&format!(
-        "https://api-web.nhle.com/v1/gamecenter/{game_id}/boxscore"
-    ))
-    .await?;
-    validate_boxscore(&mut stats, &boxscore)?;
-    Ok(stats)
+    let (game, body) = fetch_boxscore(game_id).await?;
+    ReportBatch::new(game.game_date, game_type)
+        .for_boxscore(game_id, game, &body)
+        .await
 }
 
 #[cfg(test)]
@@ -436,24 +590,45 @@ mod tests {
     use super::*;
 
     #[test]
-    fn builds_game_filtered_report_url() {
+    fn identifies_rejected_report_without_losing_http_status() {
+        let error = OfficialReportFetchError {
+            report: "skater/realtime",
+            source: ApiError::Other(400),
+        };
         assert_eq!(
-            report_url("skater", "summary", 2025020001),
-            "https://api.nhle.com/stats/rest/en/skater/summary?limit=-1&cayenneExp=gameId%3D2025020001"
+            error.to_string(),
+            "NHL skater/realtime request failed: HTTP error: 400"
         );
+        assert!(matches!(
+            std::error::Error::source(&error).and_then(|source| source.downcast_ref::<ApiError>()),
+            Some(ApiError::Other(400))
+        ));
     }
 
     #[test]
-    fn combines_skater_reports_and_goalie_summary() {
-        let stats = parse_game_stats(
-            2025020001,
-            2,
-            r#"{"data":[{"playerId":1,"seasonId":20252026,"skaterFullName":"A Skater","teamAbbrevs":"MTL","goals":1,"assists":2,"points":3,"plusMinus":2,"ppPoints":1,"shPoints":0,"gameWinningGoals":1,"timeOnIcePerGame":901.6}]}"#,
-            r#"{"data":[{"playerId":1,"hits":4,"blockedShots":2,"giveaways":1,"takeaways":3}]}"#,
-            r#"{"data":[{"playerId":2,"seasonId":20252026,"goalieFullName":"A Goalie","teamAbbrevs":"MTL","goals":1,"assists":2,"gamesStarted":1,"wins":1,"shutouts":1,"saves":27}]}"#,
-        )
-        .unwrap();
+    fn builds_paginated_date_report_url() {
+        let url = report_url("skater/summary", DATE, 3, 100);
+        assert!(url.contains("isAggregate=false&isGame=true&sort="));
+        assert!(url.contains("&start=100&limit=100&factCayenneExp=gamesPlayed%3E%3D1"));
+        assert!(url.ends_with("gameDate%3C%3D%222026-12-17%2023%3A59%3A59%22%20and%20gameDate%3E%3D%222026-12-17%22%20and%20gameTypeId%3D3"));
+        assert!(!url.contains("gameId"));
+    }
 
+    const DATE: Date = time::macros::date!(2026 - 12 - 17);
+
+    #[test]
+    fn combines_skater_reports_and_goalie_summary() {
+        let mut reports = complete_reports();
+        reports[0]["data"][0]["timeOnIcePerGame"] = serde_json::json!(901.6);
+        reports[1]["data"][0]["hits"] = serde_json::json!(4);
+        reports[1]["data"][0]["blockedShots"] = serde_json::json!(2);
+        reports[2]["data"][0]["wins"] = serde_json::json!(1);
+        reports[2]["data"][0]["shutouts"] = serde_json::json!(1);
+        reports[2]["data"][0]["goals"] = serde_json::json!(1);
+        reports[2]["data"][0]["assists"] = serde_json::json!(2);
+        let stats = parse_reports(&reports).unwrap();
+        assert_eq!(stats.skaters[0].season, 20262027);
+        assert_eq!(stats.skaters[0].team_abbrev.as_deref(), Some("MTL"));
         assert_eq!(stats.skaters[0].hits, Some(4));
         assert_eq!(stats.skaters[0].blocked_shots, Some(2));
         assert_eq!(stats.skaters[0].time_on_ice_seconds, Some(902));
@@ -465,38 +640,124 @@ mod tests {
 
     fn complete_reports() -> [serde_json::Value; 3] {
         use serde_json::json;
-        [
+        let mut pages = [
             json!({"total":2,"data":[
-                {"playerId":1,"seasonId":20252026,"skaterFullName":"Home Skater","teamAbbrevs":"MTL",
+                {"playerId":1,"skaterFullName":"Home Skater","teamAbbrev":"MTL",
                  "goals":0,"assists":0,"shots":0,"ppPoints":0,"shPoints":0,"gameWinningGoals":0,"plusMinus":0},
-                {"playerId":3,"seasonId":20252026,"skaterFullName":"Away Skater","teamAbbrevs":"TOR",
+                {"playerId":3,"skaterFullName":"Away Skater","teamAbbrev":"TOR",
                  "goals":0,"assists":0,"shots":0,"ppPoints":0,"shPoints":0,"gameWinningGoals":0,"plusMinus":0}
             ]}),
             json!({"total":2,"data":[{"playerId":1,"hits":0,"blockedShots":0},{"playerId":3,"hits":0,"blockedShots":0}]}),
             json!({"total":2,"data":[
-                {"playerId":2,"seasonId":20252026,"goalieFullName":"Home Goalie","teamAbbrevs":"MTL",
+                {"playerId":2,"goalieFullName":"Home Goalie","teamAbbrev":"MTL",
                  "goals":0,"assists":0,"wins":0,"shutouts":0,"saves":0},
-                {"playerId":4,"seasonId":20252026,"goalieFullName":"Away Goalie","teamAbbrevs":"TOR",
+                {"playerId":4,"goalieFullName":"Away Goalie","teamAbbrev":"TOR",
                  "goals":0,"assists":0,"wins":0,"shutouts":0,"saves":0}
             ]}),
-        ]
+        ];
+        for page in &mut pages {
+            for row in page["data"].as_array_mut().unwrap() {
+                row["gameId"] = json!(2026020551);
+                row["gameDate"] = json!("2026-12-17");
+            }
+        }
+        pages
     }
 
-    fn parse_reports(
-        reports: &[serde_json::Value; 3],
-    ) -> Result<OfficialGameStats, crate::AnyError> {
-        parse_game_stats(
-            2025020001,
-            2,
-            &reports[0].to_string(),
-            &reports[1].to_string(),
-            &reports[2].to_string(),
-        )
+    fn parse_reports(reports: &[Value; 3]) -> Result<OfficialGameStats, AnyError> {
+        parse_game_stats(2026020551, 2, 20262027, &daily(reports)?)
+    }
+
+    fn daily(reports: &[Value; 3]) -> Result<DailyReports, AnyError> {
+        let read = |i: usize| -> Result<Report, AnyError> {
+            let mut report = Report::default();
+            if !report.append(DATE, Page::deserialize(&reports[i])?)? {
+                return Err("missing page".into());
+            }
+            Ok(report)
+        };
+        Ok(DailyReports {
+            summaries: read(0)?,
+            realtime: read(1)?,
+            goalies: read(2)?,
+            source_attempt: None,
+        })
+    }
+
+    #[test]
+    fn pages_are_partitioned_before_matching_player_ids() {
+        let pages = complete_reports();
+        let mut data = daily(&pages).unwrap();
+        let mut rows = Report::default();
+        let mut first = pages[0].clone();
+        first["total"] = serde_json::json!(4);
+        let mut second = first.clone();
+        for row in second["data"].as_array_mut().unwrap() {
+            row["gameId"] = serde_json::json!(2026020552);
+            row["goals"] = serde_json::json!(3);
+        }
+        assert!(!rows
+            .append(DATE, Page::deserialize(&first).unwrap())
+            .unwrap());
+        assert!(rows
+            .append(DATE, Page::deserialize(&second).unwrap())
+            .unwrap());
+        data.summaries = rows;
+        let stats = parse_game_stats(2026020551, 2, 20262027, &data).unwrap();
+        assert_eq!(stats.skaters.len(), 2);
+        assert_eq!(stats.skaters[0].goals, Some(0));
+        assert!(parse_game_stats(2026020552, 2, 20262027, &data)
+            .err()
+            .unwrap()
+            .is::<crate::error::Deferred>());
+    }
+
+    #[test]
+    fn rejects_inconsistent_pages_and_malformed_rows() {
+        use serde_json::json;
+        let mut page = complete_reports()[0].clone();
+        page["total"] = json!(4);
+        for bad in [
+            "duplicate",
+            "empty",
+            "changed",
+            "wrong date",
+            "missing game",
+            "overflow",
+        ] {
+            let mut report = Report::default();
+            assert!(!report
+                .append(DATE, Page::deserialize(&page).unwrap())
+                .unwrap());
+            let mut next = page.clone();
+            for row in next["data"].as_array_mut().unwrap() {
+                row["gameId"] = json!(2026020552);
+            }
+            match bad {
+                "duplicate" => next = page.clone(),
+                "empty" => next["data"] = json!([]),
+                "changed" => next["total"] = json!(5),
+                "wrong date" => next["data"][0]["gameDate"] = json!("2026-12-18"),
+                "missing game" => next["data"][0]["gameId"] = Value::Null,
+                "overflow" => next["data"].as_array_mut().unwrap().push(json!({})),
+                _ => unreachable!(),
+            }
+            assert!(
+                report
+                    .append(DATE, Page::deserialize(&next).unwrap())
+                    .is_err(),
+                "{bad}"
+            );
+        }
+        assert!(serde_json::from_str::<Page>(r#"{"data":[]}"#).is_err());
+        let mut reports = complete_reports();
+        reports[2]["data"][0]["seasonId"] = json!(20252026);
+        assert!(parse_reports(&reports).is_err());
     }
 
     fn completed_boxscore() -> serde_json::Value {
         serde_json::json!({
-            "id":2025020001,"gameState":"OFF",
+            "id":2026020551,"gameState":"OFF",
             "homeTeam":{"abbrev":"MTL"},"awayTeam":{"abbrev":"TOR"},
             "playerByGameStats":{
                 "homeTeam":{"forwards":[{"playerId":1}],"defense":[],"goalies":[{"playerId":2,"toi":"60:00"}]},
@@ -505,9 +766,30 @@ mod tests {
         })
     }
 
+    #[tokio::test]
+    async fn wrong_boxscore_scope_stops_before_fetching_reports() {
+        let batch = ReportBatch::new(DATE, 2);
+        let mut body = completed_boxscore();
+        body["gameType"] = serde_json::json!(2);
+        body["gameDate"] = serde_json::json!("2026-12-17");
+        body["season"] = serde_json::json!(20262027);
+        for (field, wrong) in [
+            ("gameDate", serde_json::json!("2026-12-16")),
+            ("gameType", serde_json::json!(3)),
+            ("gameState", serde_json::json!("LIVE")),
+            ("id", serde_json::json!(2026020552)),
+        ] {
+            let mut other = body.clone();
+            other[field] = wrong;
+            let scope = BoxscoreScope::deserialize(&other).unwrap();
+            assert!(batch.for_boxscore(2026020551, scope, &other).await.is_err());
+            assert!(batch.pages.get().is_none());
+        }
+    }
+
     #[test]
     fn complete_inventory_does_not_allow_missing_modern_scoring_categories() {
-        let boxscore = completed_boxscore().to_string();
+        let boxscore = completed_boxscore();
         validate_boxscore(&mut parse_reports(&complete_reports()).unwrap(), &boxscore).unwrap();
         for (report, fields) in [
             (
@@ -550,7 +832,7 @@ mod tests {
             }
         }
         reports[1] = serde_json::json!({"total":0,"data":[]});
-        let stats = parse_reports(&reports).unwrap();
+        let stats = parse_game_stats(2026020551, 2, 19901991, &daily(&reports).unwrap()).unwrap();
         stats.validate().unwrap();
         assert_eq!(stats.skaters[0].goals, None);
         assert_eq!(stats.skaters[0].hits, None);
@@ -559,7 +841,7 @@ mod tests {
 
     #[test]
     fn unpublished_reports_are_typed_deferrals_and_recover_when_complete() {
-        for empty_reports in [vec![0, 1], vec![2], vec![0, 1, 2]] {
+        for empty_reports in [vec![0, 1], vec![1], vec![2], vec![0, 1, 2]] {
             let mut reports = complete_reports();
             for index in empty_reports {
                 reports[index] = serde_json::json!({"total":0,"data":[]});
@@ -568,14 +850,14 @@ mod tests {
             assert!(error.is::<crate::error::Deferred>());
         }
         assert!(parse_reports(&complete_reports()).is_ok());
-        let error = parse_game_stats(1, 2, "not json", "{}", "{}")
+        let error = daily(&[Value::Null, Value::Null, Value::Null])
             .err()
             .unwrap();
         assert!(!error.is::<crate::error::Deferred>());
     }
 
     #[test]
-    fn rejects_truncated_reports_when_total_is_supplied() {
+    fn rejects_truncated_reports() {
         for report in 0..3 {
             let mut reports = complete_reports();
             reports[report]["total"] = serde_json::json!(3);
@@ -592,12 +874,12 @@ mod tests {
             .unwrap()
             .push(serde_json::json!({"playerId":8482742,"toi":"00:00"}));
         let mut stats = parse_reports(&complete_reports()).unwrap();
-        validate_boxscore(&mut stats, &boxscore.to_string()).unwrap();
+        validate_boxscore(&mut stats, &boxscore).unwrap();
 
         // If the same player has actually played, their official report is mandatory.
         boxscore["playerByGameStats"]["homeTeam"]["forwards"][1]["toi"] =
             serde_json::json!("10:03");
-        let error = validate_boxscore(&mut stats, &boxscore.to_string()).unwrap_err();
+        let error = validate_boxscore(&mut stats, &boxscore).unwrap_err();
         assert!(error.to_string().contains("missing_player_ids=[8482742]"));
 
         // Missing skater TOI is not proof of nonparticipation.
@@ -605,7 +887,7 @@ mod tests {
             .as_object_mut()
             .unwrap()
             .remove("toi");
-        assert!(validate_boxscore(&mut stats, &boxscore.to_string()).is_err());
+        assert!(validate_boxscore(&mut stats, &boxscore).is_err());
     }
 
     #[test]
@@ -614,7 +896,7 @@ mod tests {
         let mut boxscore = completed_boxscore();
         boxscore["playerByGameStats"]["homeTeam"]["forwards"][0]["playerId"] =
             serde_json::json!(99);
-        let error = validate_boxscore(&mut stats, &boxscore.to_string()).unwrap_err();
+        let error = validate_boxscore(&mut stats, &boxscore).unwrap_err();
         assert!(error.is::<crate::error::Deferred>());
         let message = error.to_string();
         assert!(message.contains("missing_player_ids=[99]"), "{message}");
@@ -626,15 +908,15 @@ mod tests {
         let boxscore = completed_boxscore();
         let mut stats = parse_reports(&complete_reports()).unwrap();
         stats.skaters[0].team_abbrev = None;
-        assert!(validate_boxscore(&mut stats, &boxscore.to_string()).is_err());
+        assert!(validate_boxscore(&mut stats, &boxscore).is_err());
         let mut stats = parse_reports(&complete_reports()).unwrap();
         stats.goalies[0].team_abbrev = None;
-        assert!(validate_boxscore(&mut stats, &boxscore.to_string()).is_err());
+        assert!(validate_boxscore(&mut stats, &boxscore).is_err());
         let mut stats = parse_reports(&complete_reports()).unwrap();
         let mut swapped = boxscore;
         swapped["playerByGameStats"]["homeTeam"]["forwards"][0]["playerId"] = serde_json::json!(2);
         swapped["playerByGameStats"]["homeTeam"]["goalies"][0]["playerId"] = serde_json::json!(1);
-        assert!(validate_boxscore(&mut stats, &swapped.to_string()).is_err());
+        assert!(validate_boxscore(&mut stats, &swapped).is_err());
     }
 
     #[test]
@@ -642,12 +924,12 @@ mod tests {
         let mut stats = parse_reports(&complete_reports()).unwrap();
         stats.skaters[0].team_abbrev = Some("MTL,CAR".into());
         stats.goalies[0].team_abbrev = Some("CAR,MTL".into());
-        validate_boxscore(&mut stats, &completed_boxscore().to_string()).unwrap();
+        validate_boxscore(&mut stats, &completed_boxscore()).unwrap();
         assert_eq!(stats.skaters[0].team_abbrev.as_deref(), Some("MTL"));
         assert_eq!(stats.goalies[0].team_abbrev.as_deref(), Some("MTL"));
         for invalid in ["PIT,CAR", "XMTL,CAR"] {
             stats.skaters[0].team_abbrev = Some(invalid.into());
-            assert!(validate_boxscore(&mut stats, &completed_boxscore().to_string()).is_err());
+            assert!(validate_boxscore(&mut stats, &completed_boxscore()).is_err());
         }
     }
 }

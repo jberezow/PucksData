@@ -105,6 +105,36 @@ pub async fn record_response(url: &str, body: &str) -> Result<(), sqlx::Error> {
     result
 }
 
+pub(crate) fn attempt_id() -> Option<i64> {
+    CONTEXT.try_with(|context| context.attempt_id).ok()
+}
+
+/// Each game retains its own boxscore and the original receipt times of the
+/// shared stats pages. Reuse document references without re-uploading bodies.
+pub(crate) async fn link_official_reports(source: i64) -> Result<(), sqlx::Error> {
+    let Ok(context) = CONTEXT.try_with(Clone::clone) else {
+        return Ok(());
+    };
+    if source != context.attempt_id {
+        let linked = sqlx::query(
+            "INSERT INTO ingestion.source_observations(attempt_id, url, content_sha256, observed_at)
+             SELECT $1, url, content_sha256, observed_at
+             FROM ingestion.source_observations
+             WHERE attempt_id=$2 AND url LIKE 'https://api.nhle.com/stats/rest/en/%'",
+        )
+        .bind(context.attempt_id)
+        .bind(source)
+        .execute(&context.pool)
+        .await?;
+        if linked.rows_affected() < 3 {
+            return Err(sqlx::Error::Protocol(
+                "missing shared official report observations".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Attach accepted normalized versions to the same attempt as their source bodies.
 pub async fn set_transaction(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,

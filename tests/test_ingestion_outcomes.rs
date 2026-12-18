@@ -148,20 +148,20 @@ async fn sync_watermark_and_correction_candidates_follow_attempt_outcomes() {
     let candidates = official_games::query_sync_candidates(pool, audit_from)
         .await
         .unwrap();
-    assert!(!candidates.iter().any(|(id, _)| *id == old));
+    assert!(!candidates.iter().any(|(id, _, _)| *id == old));
     let key = old.to_string();
     let running = attempts::start(pool, "official_games", &key).await.unwrap();
     let candidates = official_games::query_sync_candidates(pool, audit_from)
         .await
         .unwrap();
-    assert!(candidates.iter().any(|(id, _)| *id == old));
+    assert!(candidates.iter().any(|(id, _, _)| *id == old));
     attempts::finish(pool, running, "failed", Some("upstream unavailable"))
         .await
         .unwrap();
     let candidates = official_games::query_sync_candidates(pool, audit_from)
         .await
         .unwrap();
-    assert!(candidates.iter().any(|(id, _)| *id == old));
+    assert!(candidates.iter().any(|(id, _, _)| *id == old));
     let deferred: Result<(), AnyError> = attempts::track(pool, "official_games", &key, async {
         Err(Box::new(pucksdata::error::Deferred("report pending".into())) as AnyError)
     })
@@ -174,11 +174,11 @@ async fn sync_watermark_and_correction_candidates_follow_attempt_outcomes() {
     let candidates = official_games::query_sync_candidates(pool, audit_from)
         .await
         .unwrap();
-    assert!(candidates.iter().any(|(id, _)| *id == old));
+    assert!(candidates.iter().any(|(id, _, _)| *id == old));
     let candidates = official_games::query_current_candidates(pool, audit_from, &[20252026])
         .await
         .unwrap();
-    assert!(candidates.iter().any(|(id, _)| *id == old));
+    assert!(candidates.iter().any(|(id, _, _)| *id == old));
     let retry = attempts::start(pool, "official_games", &key).await.unwrap();
     attempts::finish(pool, retry, "complete", None)
         .await
@@ -186,7 +186,7 @@ async fn sync_watermark_and_correction_candidates_follow_attempt_outcomes() {
     let candidates = official_games::query_sync_candidates(pool, audit_from)
         .await
         .unwrap();
-    assert!(!candidates.iter().any(|(id, _)| *id == old));
+    assert!(!candidates.iter().any(|(id, _, _)| *id == old));
 
     sqlx::query("DELETE FROM events WHERE game_id IN ($1,$2)")
         .bind(recent)
