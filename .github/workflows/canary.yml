@@ -63,7 +63,8 @@ jobs:
         run: |
           for attempt in 1 2 3; do
             if cargo test --test test_canary -- --ignored --nocapture \
-              && cargo test --test test_official_games -- --ignored --nocapture; then
+              && cargo test --test test_official_games -- --ignored --nocapture \
+              && cargo test --test test_official_stats -- --ignored --nocapture; then
               exit 0
             fi
             if [ "$attempt" -lt 3 ]; then

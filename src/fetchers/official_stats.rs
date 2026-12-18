@@ -18,6 +18,7 @@ pub const OFFICIAL_GAME_TYPES: [i16; 2] = [2, 3];
 #[derive(Deserialize)]
 struct SummaryResponse<T> {
     data: Vec<T>,
+    total: usize,
 }
 
 #[derive(Deserialize)]
@@ -122,12 +123,78 @@ struct GoalieSummary {
     penalty_minutes: Option<i32>,
 }
 
-/// Build the stats API summary URL for one report, season, and game type.
+/// First page of a single-season report. The NHL requires a range, even
+/// when the upper and lower season limits are identical.
 pub fn summary_url(report: &str, season: i32, game_type: i16) -> String {
+    summary_page_url(report, season, game_type, 0)
+}
+
+fn summary_page_url(report: &str, season: i32, game_type: i16, start: usize) -> String {
     format!(
-        "https://api.nhle.com/stats/rest/en/{report}/summary?limit=-1\
-         &cayenneExp=seasonId%3D{season}%20and%20gameTypeId%3D{game_type}"
+        "https://api.nhle.com/stats/rest/en/{report}/summary?isAggregate=false&isGame=false\
+         &sort=%5B%7B%22property%22%3A%22playerId%22%2C%22direction%22%3A%22ASC%22%7D%5D\
+         &start={start}&limit=100&factCayenneExp=gamesPlayed%3E%3D1\
+         &cayenneExp=gameTypeId%3D{game_type}%20and%20seasonId%3C%3D{season}\
+         %20and%20seasonId%3E%3D{season}"
     )
+}
+
+fn append_page<T>(
+    rows: &mut Vec<T>,
+    expected: &mut Option<usize>,
+    page: SummaryResponse<T>,
+    season: i32,
+    identity: fn(&T) -> (i64, i32),
+) -> Result<bool, AnyError> {
+    if *expected.get_or_insert(page.total) != page.total
+        || rows.len() + page.data.len() > page.total
+        || (page.data.is_empty() && rows.len() < page.total)
+    {
+        return Err("inconsistent season summary pagination".into());
+    }
+    // The report is sorted by player ID and has one row per player.
+    let mut previous = rows.last().map(identity).map_or(0, |(id, _)| id);
+    for row in &page.data {
+        let (id, row_season) = identity(row);
+        if id <= previous || row_season != season {
+            return Err("out-of-order, duplicate or out-of-season player".into());
+        }
+        previous = id;
+    }
+    rows.extend(page.data);
+    Ok(rows.len() == page.total)
+}
+
+/// Roster discovery and season totals must use the same complete player set.
+pub(super) async fn fetch_summary<T: serde::de::DeserializeOwned>(
+    report: &str,
+    season: i32,
+    game_type: i16,
+    identity: fn(&T) -> (i64, i32),
+) -> Result<Vec<T>, AnyError> {
+    let mut rows = Vec::new();
+    let mut expected = None;
+    loop {
+        let start = rows.len();
+        let url = summary_page_url(report, season, game_type, start);
+        let page = async {
+            let body = fetch_api_text(&url).await?;
+            append_page(
+                &mut rows,
+                &mut expected,
+                serde_json::from_str(&body)?,
+                season,
+                identity,
+            )
+        }
+        .await
+        .map_err(|error| {
+            format!("NHL {report}/summary season={season} type={game_type} start={start}: {error}")
+        })?;
+        if page {
+            return Ok(rows);
+        }
+    }
 }
 
 /// Fetch official skater totals for one season and game type.
@@ -138,11 +205,12 @@ pub async fn fetch_skater_season(
     season: i32,
     game_type: i16,
 ) -> Result<Vec<DbOfficialSkaterSeason>, AnyError> {
-    let json = fetch_api_text(&summary_url("skater", season, game_type)).await?;
-    let response: SummaryResponse<SkaterSummary> = serde_json::from_str(&json)?;
+    let rows = fetch_summary("skater", season, game_type, |row: &SkaterSummary| {
+        (row.player_id, row.season_id)
+    })
+    .await?;
 
-    Ok(response
-        .data
+    Ok(rows
         .into_iter()
         .map(|row| DbOfficialSkaterSeason {
             player_id: row.player_id,
@@ -180,11 +248,12 @@ pub async fn fetch_goalie_season(
     season: i32,
     game_type: i16,
 ) -> Result<Vec<DbOfficialGoalieSeason>, AnyError> {
-    let json = fetch_api_text(&summary_url("goalie", season, game_type)).await?;
-    let response: SummaryResponse<GoalieSummary> = serde_json::from_str(&json)?;
+    let rows = fetch_summary("goalie", season, game_type, |row: &GoalieSummary| {
+        (row.player_id, row.season_id)
+    })
+    .await?;
 
-    Ok(response
-        .data
+    Ok(rows
         .into_iter()
         .map(|row| DbOfficialGoalieSeason {
             player_id: row.player_id,
@@ -220,18 +289,44 @@ mod tests {
 
     #[test]
     fn builds_summary_urls_for_both_reports() {
-        assert_eq!(
-            summary_url("skater", 20242025, 2),
-            "https://api.nhle.com/stats/rest/en/skater/summary?limit=-1\
-             &cayenneExp=seasonId%3D20242025%20and%20gameTypeId%3D2"
-        );
-        assert!(summary_url("goalie", 19171918, 3).contains("goalie/summary"));
-        assert!(summary_url("goalie", 19171918, 3).contains("gameTypeId%3D3"));
+        let url = summary_url("skater", 20242025, 2);
+        assert!(url.contains("isAggregate=false&isGame=false&sort="));
+        assert!(url.contains("&start=0&limit=100&"));
+        assert!(url.ends_with(
+            "gameTypeId%3D2%20and%20seasonId%3C%3D20242025%20and%20seasonId%3E%3D20242025"
+        ));
+        let second = summary_page_url("goalie", 19171918, 3, 100);
+        assert!(second.contains("goalie/summary"));
+        assert!(second.contains("&start=100&limit=100&"));
+        assert!(second.contains("gameTypeId%3D3"));
+    }
+
+    #[test]
+    fn season_pages_require_stable_totals_unique_sorted_players_and_correct_scope() {
+        let mut rows = Vec::new();
+        let mut total = None;
+        let season = 20262027;
+        let mut append = |data, count| {
+            append_page(
+                &mut rows,
+                &mut total,
+                SummaryResponse { data, total: count },
+                season,
+                |row: &(i64, i32)| *row,
+            )
+        };
+        assert!(!append(vec![(1, season)], 2).unwrap());
+        assert!(append(vec![], 2).is_err());
+        assert!(append(vec![(1, season)], 2).is_err());
+        assert!(append(vec![(2, season)], 3).is_err());
+        assert!(append(vec![(2, 20252026)], 2).is_err());
+        assert!(append(vec![(2, season)], 2).unwrap());
+        assert_eq!(rows.len(), 2);
     }
 
     #[test]
     fn parses_a_modern_skater_row() {
-        let json = r#"{"data":[{
+        let json = r#"{"total":1,"data":[{
             "playerId": 8478402, "seasonId": 20242025, "skaterFullName": "Connor McDavid",
             "positionCode": "C", "shootsCatches": "L", "teamAbbrevs": "EDM",
             "gamesPlayed": 67, "goals": 26, "assists": 74, "points": 100,
@@ -252,7 +347,7 @@ mod tests {
     #[test]
     fn parses_an_early_season_row_with_absent_fields() {
         // 1917-18 predates shots, plus-minus, and ice time.
-        let json = r#"{"data":[{
+        let json = r#"{"total":1,"data":[{
             "playerId": 8445000, "seasonId": 19171918, "skaterFullName": "Joe Malone",
             "gamesPlayed": 20, "goals": 44, "assists": 4, "points": 48,
             "penaltyMinutes": 30, "gameWinningGoals": 5,
@@ -270,7 +365,7 @@ mod tests {
 
     #[test]
     fn parses_a_goalie_row_with_ties() {
-        let json = r#"{"data":[{
+        let json = r#"{"total":1,"data":[{
             "playerId": 8449000, "seasonId": 19671968, "goalieFullName": "Gump Worsley",
             "shootsCatches": "L", "teamAbbrevs": "MTL", "gamesPlayed": 40,
             "gamesStarted": null, "wins": 19, "losses": 9, "ties": 8,
