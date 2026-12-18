@@ -143,7 +143,8 @@ nonempty events, unique source IDs, and no transformation warnings. Historical
 transformation warnings are retained in `ingestion.diagnostics`. These checks
 reject detectable truncation and inconsistency, not every possible source error.
 
-An unsuccessful sync does not advance `sync_state.last_sync_at`. Attempt records
+A failed sync preserves its overall success timestamp. A partial daily pass can
+advance [individual stage timestamps](GAME_WEBHOOKS.md#polling-and-delivery). Attempt records
 distinguish complete, partial, failed, unavailable, and unfinished work. A `running` record
 may belong to an active or interrupted process; check the worker before replaying.
 

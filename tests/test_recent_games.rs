@@ -99,6 +99,56 @@ async fn daily_success_uses_a_separate_consumer_watermark() {
         return;
     }
     let pool = common::test_pool().await;
+    use pucksdata::process::recent_games::record_daily_progress;
+
+    let progress = || {
+        sqlx::query_as::<_, (String, Option<i32>)>(
+            "SELECT key,last_sync_games FROM public.sync_state
+             WHERE key IN ('daily_schedule','daily_rosters','daily_official_reports','official_games')
+             ORDER BY key",
+        )
+        .fetch_all(pool)
+    };
+    // A rejected roster still permits an independently complete official audit.
+    record_daily_progress(pool, 15, false, Some(7))
+        .await
+        .unwrap();
+    assert_eq!(
+        progress().await.unwrap(),
+        vec![
+            ("daily_official_reports".to_owned(), Some(7)),
+            ("daily_schedule".to_owned(), Some(15)),
+        ]
+    );
+    // A failed audit keeps its last good timestamp even when rosters recover.
+    let stamp = || {
+        sqlx::query_scalar::<_, time::OffsetDateTime>(
+            "SELECT last_sync_at FROM public.sync_state WHERE key='daily_official_reports'",
+        )
+        .fetch_one(pool)
+    };
+    let schedule = || {
+        sqlx::query_scalar::<_, time::OffsetDateTime>(
+            "SELECT last_sync_at FROM public.sync_state WHERE key='daily_schedule'",
+        )
+        .fetch_one(pool)
+    };
+    let accepted = stamp().await.unwrap();
+    assert_eq!(schedule().await.unwrap(), accepted);
+    record_daily_progress(pool, 12, true, None).await.unwrap();
+    assert_eq!(stamp().await.unwrap(), accepted);
+    assert!(schedule().await.unwrap() > accepted);
+    assert_eq!(
+        progress().await.unwrap(),
+        vec![
+            ("daily_official_reports".to_owned(), Some(7)),
+            ("daily_rosters".to_owned(), None),
+            ("daily_schedule".to_owned(), Some(12)),
+        ]
+    );
+    record_daily_progress(pool, 0, true, Some(0)).await.unwrap();
+    assert_eq!(progress().await.unwrap()[0].1, Some(0));
+
     pucksdata::process::recent_games::record_daily_success(pool, 7)
         .await
         .unwrap();
@@ -115,8 +165,11 @@ async fn daily_success_uses_a_separate_consumer_watermark() {
     .await
     .unwrap();
     assert_eq!(games, 0);
-    sqlx::query("DELETE FROM ingestion.sync_state WHERE key='official_games'")
-        .execute(pool)
-        .await
-        .unwrap();
+    sqlx::query(
+        "DELETE FROM ingestion.sync_state WHERE key IN
+        ('daily_schedule','daily_rosters','daily_official_reports','official_games')",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
 }

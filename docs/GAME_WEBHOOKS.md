@@ -15,23 +15,26 @@ necessary during rollout and as recovery mechanisms.
 
 ## Polling and delivery
 
-Run `pucksdata sync-games` hourly. It uses the existing ingestion lease,
+Run `pucksdata sync-games` every 30 minutes. It uses the existing ingestion lease,
 refreshes known recent game metadata from boxscores, then attempts complete official
 reports. Incomplete reports retry on subsequent passes; successful final reports
 are rechecked every six hours for three days. Run `pucksdata sync-games --daily`
-once daily to discover schedules (including the upcoming season in September),
+twice daily to discover schedules (including the upcoming season in September),
 refresh active players and rosters, and audit official game corrections. This
 audit uses three days, fourteen on Sundays, and retries missing or failed reports
 throughout the active seasons. Full `sync`, event ingestion, historical player
 audits, and derived analytics refreshes are manual maintenance. `sync-games --daily` advances a separate `official_games` success watermark in
 `public.sync_state` only after schedule, roster, and official-report work succeeds.
-Consumers that gate scheduled scoring on freshness should accept this key or the
-legacy `singleton` full-sync key before replacing external full-sync schedules.
-The frequent pass does not advance either watermark. `sync-games` does not advance the full-sync success watermark and does
-not claim event/shift/derived data was refreshed. A full sync holding the writer
-lease can defer a fast pass; the next cron retries.
+Consumers that need all three datasets can also accept the legacy `singleton`
+full-sync key. Readers that only need game data can accept matching, fresh
+`daily_schedule` and `daily_official_reports` timestamps. Successful stages of
+the same daily pass receive one database transaction timestamp. A rejected roster
+leaves `daily_rosters` and the overall marker unchanged. An incomplete report
+audit leaves `daily_official_reports` unchanged. The frequent pass cannot advance
+these timestamps. A full sync holding the writer lease can defer a fast pass.
+The next cron retries.
 
-Run `pucksdata deliver-webhooks` hourly in a separate service. It does not need
+Run `pucksdata deliver-webhooks` every 30 minutes in a separate service. It does not need
 the ingestion lease and can deliver successfully committed games while other
 imports are incomplete. Configure only this service with:
 
@@ -50,11 +53,11 @@ Suggested Railway commands (UTC, independent of daylight saving):
 
 | Service | Cron | Command |
 | --- | --- | --- |
-| Recent games | `0 * * * *` | `timeout --signal=TERM --kill-after=10s 4m pucksdata sync-games` |
-| Delivery | `5 * * * *` | `timeout --signal=TERM --kill-after=5s 50s pucksdata deliver-webhooks` |
+| Recent games | `0,30 * * * *` | `timeout --signal=TERM --kill-after=10s 4m pucksdata sync-games` |
+| Delivery | `3,33 * * * *` | `timeout --signal=TERM --kill-after=5s 50s pucksdata deliver-webhooks` |
 
-Use restart policy NEVER for these cron services. Delivery is offset five minutes
-after game polling; a slow pass can leave notification delivery to the next tick.
+Use restart policy NEVER for these cron services. Delivery starts three minutes
+after game polling. A slow pass can leave delivery to the next tick.
 Run `sync-games --daily` before each scheduled consumer reconciliation (the current
 production schedule uses morning and noon maintenance). Stop separate full-sync
 daemons and disable duplicate GitHub schedules. The GitHub maintenance workflow
