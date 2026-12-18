@@ -16,9 +16,6 @@ pub async fn refresh(pool: &sqlx::PgPool) -> Result<(), crate::AnyError> {
     let rosters = fetched
         .current_rosters
         .ok_or("current roster observation unavailable")?;
-    if !rosters.is_complete() {
-        return Err("current roster observation incomplete; snapshot preserved".into());
-    }
     let snapshot_id = loaders::rosters::insert_roster_snapshot(pool, &rosters).await?;
     tracing::info!(
         snapshot_id,

@@ -150,10 +150,10 @@ pub async fn fetch_games_for_season(season_year: i32) -> Result<Vec<StatsGameRec
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct CalendarTeam {
+pub(super) struct CalendarTeam {
     id: i64,
     season_id: i32,
-    abbrev: String,
+    pub(super) abbrev: String,
 }
 
 #[derive(Deserialize)]
@@ -172,7 +172,7 @@ struct ClubSchedule {
     games: Vec<ClubGame>,
 }
 
-async fn fetch_club_catalog(season: i32) -> Result<Vec<StatsGameRecord>, AnyError> {
+pub(super) async fn fetch_calendar_teams(season: i32) -> Result<Vec<CalendarTeam>, AnyError> {
     #[derive(Deserialize)]
     struct Calendar {
         teams: Vec<CalendarTeam>,
@@ -183,19 +183,25 @@ async fn fetch_club_catalog(season: i32) -> Result<Vec<StatsGameRecord>, AnyErro
     );
     let calendar: Calendar = serde_json::from_str(&fetch_api_text(&url).await?)?;
     let mut teams = std::collections::HashSet::new();
+    let mut abbrevs = std::collections::HashSet::new();
     if calendar.teams.is_empty()
         || calendar.teams.iter().any(|t| {
             t.season_id != season
                 || t.id <= 0
                 || !teams.insert(t.id)
+                || !abbrevs.insert(t.abbrev.as_str())
                 || t.abbrev.len() != 3
                 || !t.abbrev.bytes().all(|b| b.is_ascii_uppercase())
         })
     {
         return Err("club calendar has missing, duplicate or wrong-season teams".into());
     }
+    Ok(calendar.teams)
+}
+
+async fn fetch_club_catalog(season: i32) -> Result<Vec<StatsGameRecord>, AnyError> {
     let mut schedules = Vec::new();
-    for team in calendar.teams {
+    for team in fetch_calendar_teams(season).await? {
         let url = format!(
             "https://api-web.nhle.com/v1/club-schedule-season/{}/{season}",
             team.abbrev

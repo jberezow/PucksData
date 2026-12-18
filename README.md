@@ -110,6 +110,14 @@ pass ended safely, not that all source data is fresh. Database errors, malformed
 reports, and unexpected failures still exit unsuccessfully. Manual fetch commands
 retain their failure exit status for incomplete reports.
 
+Current roster publication requires the same club list in the NHL standings and
+that season's schedule calendar. Every club must return members, and each player
+ID may occur only once. The loader checks stored regular-season clubs as well,
+using the previous snapshot when no active schedule exists. A disagreement
+preserves the last accepted snapshot for readers. Inspect the rejected clubs or
+duplicate player ID and retry after the source has settled. The daily official
+game audit can still run while the roster feed is inconsistent.
+
 The default sync correction window is three days, widened to fourteen on
 Sundays (UTC). Failed or partial syncs return an error and preserve the previous
 success watermark. Shift ingestion runs separately from sync.

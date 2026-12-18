@@ -87,6 +87,8 @@ struct LocalizedAbbrev {
 
 #[derive(serde::Deserialize)]
 struct StandingsTeam {
+    #[serde(rename = "seasonId")]
+    season_id: i32,
     #[serde(rename = "teamAbbrev")]
     team_abbrev: LocalizedAbbrev,
 }
@@ -112,22 +114,40 @@ struct RosterResponse {
     goalies: Vec<RosterPlayer>,
 }
 
-/// Fetch abbreviations for all currently active NHL teams.
-///
-/// Uses the standings endpoint (`/v1/standings/now`) which always reflects
-/// the 32 teams currently competing in the NHL season. This avoids the
-/// `/stats/rest/en/team?cayenneExp=active=1` filter (HTTP 400 — that endpoint
-/// has no `active` column) and the `/franchise` list (includes 40 entries:
-/// historical defunct franchises such as the Brooklyn Americans and Hamilton
-/// Tigers, plus relocated teams like the Arizona Coyotes).
+/// Compare two independent club inventories, even on a fresh database that
+/// has not loaded the schedule yet. The league size can change between seasons.
+fn verify_clubs(
+    standings: StandingsResponse,
+    season: i32,
+    expected: impl Iterator<Item = String>,
+) -> Result<Vec<String>, AnyError> {
+    let expected: std::collections::BTreeSet<_> = expected.collect();
+    let mut observed = std::collections::BTreeSet::new();
+    for row in standings.standings {
+        if row.season_id != season || !observed.insert(row.team_abbrev.default) {
+            return Err("standings contain duplicate clubs or multiple seasons".into());
+        }
+    }
+    if observed.is_empty() || observed != expected {
+        let missing: Vec<_> = expected.difference(&observed).collect();
+        let unexpected: Vec<_> = observed.difference(&expected).collect();
+        return Err(format!(
+            "roster clubs disagree with schedule calendar for {season}: missing={missing:?} unexpected={unexpected:?}"
+        ).into());
+    }
+    Ok(observed.into_iter().collect())
+}
+
 async fn fetch_active_team_abbrevs() -> Result<Vec<String>, AnyError> {
     let json = fetch_api_text("https://api-web.nhle.com/v1/standings/now").await?;
     let resp: StandingsResponse = serde_json::from_str(&json)?;
-    Ok(resp
+    let season = resp
         .standings
-        .into_iter()
-        .map(|s| s.team_abbrev.default)
-        .collect())
+        .first()
+        .ok_or("empty NHL standings")?
+        .season_id;
+    let calendar = super::games::fetch_calendar_teams(season).await?;
+    verify_clubs(resp, season, calendar.into_iter().map(|team| team.abbrev))
 }
 
 /// Fetch the source membership details for one team's current roster.
@@ -172,6 +192,9 @@ pub async fn fetch_current_rosters() -> Result<CurrentRosterObservation, AnyErro
 
     for abbrev in teams {
         match fetch_team_roster(&abbrev).await {
+            Ok(team_memberships) if team_memberships.is_empty() => {
+                tracing::warn!(club = %abbrev, "empty roster response; preserving the previous snapshot");
+            }
             Ok(team_memberships) => {
                 fetched_team_count += 1;
                 memberships.extend(team_memberships);
@@ -471,7 +494,38 @@ pub async fn fetch_players_for_seasons(seasons: &[i32]) -> Result<PlayerFetchRes
 
 #[cfg(test)]
 mod tests {
-    use super::{roster_to_memberships, RosterResponse};
+    use super::{roster_to_memberships, verify_clubs, RosterResponse, StandingsResponse};
+
+    #[test]
+    fn roster_clubs_must_match_the_independent_calendar() {
+        let clubs = |teams: &[(&str, i32)], expected: &[&str]| {
+            let rows: Vec<_> = teams
+                .iter()
+                .map(|(club, season)| {
+                    serde_json::json!({
+                        "seasonId": season, "teamAbbrev": {"default": club}
+                    })
+                })
+                .collect();
+            let parsed: StandingsResponse =
+                serde_json::from_value(serde_json::json!({"standings": rows})).unwrap();
+            verify_clubs(parsed, 20262027, expected.iter().map(|v| v.to_string()))
+        };
+        let one = ("AAA", 20262027);
+        let two = ("BBB", 20262027);
+        let expected = ["AAA", "BBB"];
+        assert_eq!(clubs(&[two, one], &expected).unwrap(), expected);
+        assert!(clubs(&[one], &expected)
+            .unwrap_err()
+            .to_string()
+            .contains("BBB"));
+        assert!(clubs(&[one, one, two], &expected).is_err());
+        assert!(clubs(&[one, ("CCC", 20262027)], &expected).is_err());
+        assert!(clubs(&[one, ("BBB", 20252026)], &expected).is_err());
+        assert!(clubs(&[], &[]).is_err());
+        // An independently confirmed expansion needs no league-size constant.
+        assert!(clubs(&[one, two, ("CCC", 20262027)], &["AAA", "BBB", "CCC"]).is_ok());
+    }
 
     #[test]
     fn current_roster_preserves_source_group_and_position() {
