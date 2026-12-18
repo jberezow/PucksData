@@ -190,6 +190,17 @@ async fn test_coverage_describes_official_tables() {
 #[tokio::test]
 #[ignore = "requires the live NHL stats API"]
 async fn live_official_stats_span_the_archive() {
+    // Exercise the same player ID projection used by daily maintenance, including
+    // playoffs. Current rosters alone cannot cover all players from this season.
+    let ids = pucksdata::fetchers::players::enumerate_player_ids(&[20262027])
+        .await
+        .unwrap();
+    assert!(
+        ids.len() >= 900,
+        "expected skaters and goalies across multiple pages"
+    );
+    assert!(ids.windows(2).all(|pair| pair[0] < pair[1]));
+
     // 1917-18 predates shots and ice time but still reports games played.
     let earliest = pucksdata::fetchers::official_stats::fetch_skater_season(19171918, 2)
         .await

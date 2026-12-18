@@ -74,14 +74,10 @@ pub struct PlayerLanding {
 
 #[derive(serde::Deserialize)]
 struct PlayerIdRecord {
+    #[serde(rename = "seasonId")]
+    season_id: i32,
     #[serde(rename = "playerId")]
     player_id: i64,
-}
-
-#[derive(serde::Deserialize)]
-struct ApiResponse<T> {
-    data: Vec<T>,
-    total: Option<i64>,
 }
 
 #[derive(serde::Deserialize)]
@@ -191,47 +187,6 @@ pub async fn fetch_current_rosters() -> Result<CurrentRosterObservation, AnyErro
     })
 }
 
-/// Paginate a stats summary endpoint (skater or goalie) for a given game type and season,
-/// collecting all player IDs.
-///
-/// `season_id` must be provided (e.g. 20252026). Querying without a season filter is no longer
-/// supported: the API returns at most 10,000 rows sorted by playerId ASC, which only covers
-/// historical players from the 1930s–90s and silently omits all modern players (IDs > ~8,448,000).
-async fn fetch_stats_player_ids(
-    entity: &str,
-    game_type: u8,
-    season_id: i32,
-) -> Result<HashSet<i64>, AnyError> {
-    let mut all_ids: HashSet<i64> = HashSet::new();
-    let base_url = format!(
-        "https://api.nhle.com/stats/rest/en/{entity}/summary?limit=100&start={{}}&sort=playerId&dir=asc&cayenneExp=gameTypeId%3D{game_type}%20and%20seasonId%3D{season_id}"
-    );
-
-    let first_url = base_url.replace("{}", "0");
-    let first_json = fetch_api_text(&first_url).await?;
-    let first_resp: ApiResponse<PlayerIdRecord> = serde_json::from_str(&first_json)?;
-    let total = first_resp.total.unwrap_or(0) as usize;
-    for r in first_resp.data {
-        all_ids.insert(r.player_id);
-    }
-
-    let mut offset = 100usize;
-    while all_ids.len() < total && offset < total {
-        let page_url = base_url.replace("{}", &offset.to_string());
-        let page_json = fetch_api_text(&page_url).await?;
-        let page_resp: ApiResponse<PlayerIdRecord> = serde_json::from_str(&page_json)?;
-        if page_resp.data.is_empty() {
-            break;
-        }
-        for r in page_resp.data {
-            all_ids.insert(r.player_id);
-        }
-        offset += 100;
-    }
-
-    Ok(all_ids)
-}
-
 /// Fetch all player IDs from two complementary sources and deduplicate:
 ///
 /// 1. Current team rosters — catches all active players, including those who
@@ -292,13 +247,15 @@ async fn enumerate_player_ids_and_rosters(
         let mut stats_done = 0usize;
         for &season_id in seasons {
             for entity in ["skater", "goalie"] {
-                for game_type in [2u8, 3u8] {
-                    match fetch_stats_player_ids(entity, game_type, season_id).await {
-                        Ok(ids) => {
-                            all_ids.extend(ids);
-                        }
-                        Err(e) => return Err(e),
-                    }
+                for game_type in super::official_stats::OFFICIAL_GAME_TYPES {
+                    let rows = super::official_stats::fetch_summary(
+                        entity,
+                        season_id,
+                        game_type,
+                        |row: &PlayerIdRecord| (row.player_id, row.season_id),
+                    )
+                    .await?;
+                    all_ids.extend(rows.into_iter().map(|row| row.player_id));
                     stats_done += 1;
                     if stats_done.is_multiple_of(8) || stats_done == stats_total {
                         tracing::info!(
