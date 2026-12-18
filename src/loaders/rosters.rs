@@ -13,11 +13,7 @@ pub async fn insert_roster_snapshot(
     pool: &sqlx::PgPool,
     observation: &CurrentRosterObservation,
 ) -> Result<i64, LoadError> {
-    if !observation.is_complete() || observation.memberships.is_empty() {
-        return Err(LoadError::Validation(
-            "refusing to persist an incomplete or empty roster observation".to_string(),
-        ));
-    }
+    observation.validate().map_err(LoadError::Validation)?;
 
     let team_abbrevs: Vec<&str> = observation
         .memberships
@@ -46,6 +42,38 @@ pub async fn insert_roster_snapshot(
         .collect();
 
     let mut transaction = pool.begin().await?;
+
+    // A shortened standings response can agree with its own reported count.
+    // Check the stored schedule independently, even for direct loader calls.
+    // At season rollover the newest regular-season schedule takes precedence.
+    let seasons = crate::process::sync::active_seasons(time::OffsetDateTime::now_utc().date());
+    let missing: Vec<String> = sqlx::query_scalar(
+        r#"WITH scheduled AS (
+               SELECT DISTINCT unnest(ARRAY[home_team_id, away_team_id]) AS team_id
+               FROM games
+               WHERE game_type=2 AND season=(
+                   SELECT MAX(season) FROM games WHERE game_type=2 AND season=ANY($1)
+               )
+           ), required AS (
+               SELECT team_id FROM scheduled
+               UNION
+               SELECT team_id FROM roster_memberships
+               WHERE snapshot_id=(SELECT MAX(snapshot_id) FROM roster_snapshots)
+                 AND NOT EXISTS (SELECT 1 FROM scheduled)
+           )
+           SELECT abbrev FROM required JOIN teams USING(team_id)
+           WHERE abbrev <> ALL($2) ORDER BY abbrev"#,
+    )
+    .bind(seasons)
+    .bind(&team_abbrevs)
+    .fetch_all(&mut *transaction)
+    .await?;
+    if !missing.is_empty() {
+        return Err(LoadError::Validation(format!(
+            "roster snapshot is missing expected clubs: {}",
+            missing.join(", ")
+        )));
+    }
     let snapshot_id: i64 = sqlx::query_scalar(
         r#"INSERT INTO roster_snapshots (source, team_count, player_count)
            VALUES ($1, $2, $3)

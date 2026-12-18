@@ -296,17 +296,9 @@ async fn run_sync_inner(
         let writing = Instant::now();
         crate::loaders::players::upsert_players(pool, &fetched_players.players).await?;
         tracing::info!(phase = "players", elapsed_s = writing.elapsed().as_secs_f64(), count = fetched_players.players.len(), "players upserted");
-        if let Some(rosters) = fetched_players.current_rosters {
-            if rosters.is_complete() {
-                let snapshot_id =
-                    crate::loaders::rosters::insert_roster_snapshot(pool, &rosters).await?;
-                tracing::info!(phase = "rosters", snapshot_id, teams = rosters.fetched_team_count, memberships = rosters.memberships.len(), "roster snapshot written");
-            } else {
-                return Err("current roster observation incomplete; snapshot preserved".into());
-            }
-        } else {
-            return Err("current roster observation unavailable".into());
-        }
+        let rosters = fetched_players.current_rosters.ok_or("current roster observation unavailable")?;
+        let snapshot_id = crate::loaders::rosters::insert_roster_snapshot(pool, &rosters).await?;
+        tracing::info!(phase = "rosters", snapshot_id, teams = rosters.fetched_team_count, memberships = rosters.memberships.len(), "roster snapshot written");
         // A failure before this checkpoint merely repeats the audit next run.
         sqlx::query(
             "INSERT INTO ingestion.player_audits(season)

@@ -59,7 +59,41 @@ pub struct CurrentRosterObservation {
 
 impl CurrentRosterObservation {
     pub fn is_complete(&self) -> bool {
-        self.expected_team_count > 0 && self.fetched_team_count == self.expected_team_count
+        self.validate().is_ok()
+    }
+
+    /// A successful HTTP response can still describe an empty club or a player
+    /// on two different teams during a trade. Neither is safe to publish.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.expected_team_count == 0 || self.fetched_team_count != self.expected_team_count {
+            return Err(format!(
+                "roster snapshot received {} of {} expected clubs",
+                self.fetched_team_count, self.expected_team_count
+            ));
+        }
+        let mut clubs = std::collections::HashSet::new();
+        let mut players = std::collections::HashMap::new();
+        for member in &self.memberships {
+            let club = member.team_abbrev.as_str();
+            if club.is_empty() || member.player_id <= 0 {
+                return Err("roster snapshot contains an invalid club or player ID".into());
+            }
+            clubs.insert(club);
+            if let Some(previous) = players.insert(member.player_id, club) {
+                return Err(format!(
+                    "duplicate roster player {} in {previous} and {club}",
+                    member.player_id
+                ));
+            }
+        }
+        if clubs.len() != self.expected_team_count {
+            return Err(format!(
+                "roster snapshot has {} nonempty clubs, expected {}",
+                clubs.len(),
+                self.expected_team_count
+            ));
+        }
+        Ok(())
     }
 }
 

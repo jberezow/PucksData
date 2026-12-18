@@ -211,6 +211,102 @@ async fn test_complete_roster_snapshot_is_queryable() {
     .unwrap();
     assert_eq!(membership, ("TST".into(), 9_000_002, "forward".into()));
 
+    // A bad feed must not advance the view, including when HTTP succeeded.
+    let member = observation.memberships[0].clone();
+    for (expected, memberships) in [
+        (2, vec![member.clone()]),
+        (1, vec![member.clone(), member.clone()]),
+        (
+            2,
+            vec![
+                member.clone(),
+                pucksdata::models::DbRosterMembership {
+                    team_abbrev: "ALT".into(),
+                    ..member.clone()
+                },
+            ],
+        ),
+        (
+            1,
+            vec![pucksdata::models::DbRosterMembership {
+                player_id: 0,
+                ..member.clone()
+            }],
+        ),
+        (
+            1,
+            vec![pucksdata::models::DbRosterMembership {
+                team_abbrev: "ALT".into(),
+                ..member.clone()
+            }],
+        ),
+    ] {
+        let candidate = pucksdata::models::CurrentRosterObservation {
+            expected_team_count: expected,
+            fetched_team_count: expected,
+            memberships,
+        };
+        let result = pucksdata::loaders::rosters::insert_roster_snapshot(pool, &candidate).await;
+        assert!(matches!(
+            result,
+            Err(pucksdata::error::LoadError::Validation(_))
+        ));
+        let visible: i64 = sqlx::query_scalar(
+            "SELECT snapshot_id FROM analytics.current_rosters WHERE player_id=9000002",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(visible, snapshot_id);
+    }
+
+    // The new season includes a club absent even from the previous snapshot.
+    sqlx::query(
+        "INSERT INTO teams(team_id,full_name,common_name,place_name,abbrev)
+         VALUES (9000003, 'Other Club', 'Other', 'Elsewhere', 'TSC')",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO games(game_id,season,game_date,home_team_id,away_team_id,game_type)
+         VALUES (9000003001,$1,CURRENT_DATE,9000002,9000003,2)",
+    )
+    .bind(pucksdata::process::sync::current_season())
+    .execute(pool)
+    .await
+    .unwrap();
+    let error = pucksdata::loaders::rosters::insert_roster_snapshot(pool, &observation)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("TSC"));
+    let mut expanded = observation;
+    expanded.expected_team_count += 1;
+    expanded.fetched_team_count += 1;
+    expanded
+        .memberships
+        .push(pucksdata::models::DbRosterMembership {
+            team_abbrev: "TSC".into(),
+            player_id: 9_000_003,
+            ..member
+        });
+    let next = pucksdata::loaders::rosters::insert_roster_snapshot(pool, &expanded)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM roster_snapshots WHERE snapshot_id=$1")
+        .bind(next)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM games WHERE game_id=9000003001")
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM teams WHERE team_id=9000003")
+        .execute(pool)
+        .await
+        .unwrap();
+
     sqlx::query("DELETE FROM roster_snapshots WHERE snapshot_id = $1")
         .bind(snapshot_id)
         .execute(pool)
